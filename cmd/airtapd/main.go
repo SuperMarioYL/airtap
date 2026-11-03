@@ -34,6 +34,13 @@ import (
 // (the agent loop progress) is never contaminated by daemon chatter.
 var log = zerolog.New(os.Stderr).With().Timestamp().Logger()
 
+// version is the daemon version. Overridden at release time by the goreleaser
+// ldflags `-X main.version=<git tag>`; a bare `go build` reports the current
+// release. Before v0.8.0 this variable did not exist, so the ldflag the release
+// pipeline passed to airtapd was silently a no-op (fix-airtapd-version-surface-
+// and-lockstep) and an operator on the box had no way to identify the build.
+var version = "0.8.0"
+
 // loopMu serializes loop runs. The agent Loop holds a single output sink
 // (l.out) set via SetOutput; concurrent connections would otherwise
 // clobber each other's sink. MVP is single-operator, so queueing is fine.
@@ -43,7 +50,12 @@ func main() {
 	manifestPath := flag.String("manifest", "./airtap.yaml", "path to airtap.yaml EgressManifest")
 	certPath := flag.String("cert", "./airtap.crt", "server leaf cert (mTLS)")
 	keyPath := flag.String("key", "./airtap.key", "server leaf key (mTLS)")
+	showVersion := flag.Bool("version", false, "print the airtapd version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("airtapd %s\n", version)
+		return
+	}
 
 	m, err := manifest.Load(*manifestPath)
 	if err != nil {
@@ -55,19 +67,16 @@ func main() {
 		Str("egress", m.Egress.Mode).
 		Msg("airtapd: manifest loaded")
 
-	// chdir into the agent workdir so the read/write/list/bash tools
-	// operate relative to the repo root the agent is meant to edit.
-	if err := os.Chdir(m.Agent.Workdir); err != nil {
-		fail(fmt.Errorf("airtapd: chdir %s: %w", m.Agent.Workdir, err))
-	}
-
-	// The audit trail is the single append-only record of every outbound
-	// dial attempt; the egress proxy records to it on every allow/deny.
-	auditLog, err := audit.New(m.Egress.Audit)
+	// Open the daemon's own path-valued resources (audit trail, mTLS listener)
+	// while still in the invocation directory, then enter the agent workdir.
+	auditLog, ln, err := prepareRun(m, *certPath, *keyPath)
 	if err != nil {
 		fail(err)
 	}
 	defer auditLog.Close()
+	defer ln.Close()
+	log.Info().Str("addr", m.Box.Addr).Msg("airtapd: listening (mTLS)")
+	log.Info().Str("workdir", m.Agent.Workdir).Msg("airtapd: agent tools run in workdir")
 
 	// The egress proxy is the sole network egress point. NewLoop wires
 	// it into http.DefaultTransport.DialContext below, so the model
@@ -118,13 +127,6 @@ func main() {
 		log.Info().Msg("airtapd: netns isolation available — bash subprocesses will be loopback-only")
 	}
 
-	ln, err := tunnel.Listen(m.Box.Addr, m.Box.CA, *certPath, *keyPath)
-	if err != nil {
-		fail(err)
-	}
-	defer ln.Close()
-	log.Info().Str("addr", m.Box.Addr).Msg("airtapd: listening (mTLS)")
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -132,6 +134,33 @@ func main() {
 		defer c.Close()
 		handleConn(ctx, loop, registry, pluginName, c)
 	})
+}
+
+// prepareRun opens the daemon's own path-valued resources and then enters the
+// agent workdir. Order is the whole point: box.ca, egress.audit and the
+// -cert/-key flags are paths the operator supplied relative to where airtapd
+// was started, so they are opened FIRST; agent.workdir is entered LAST so only
+// the agent tools operate inside the repository. v0.7.0 chdir'd first, which
+// silently reinterpreted every one of those paths inside the workdir — with the
+// shipped examples/airtap.yaml shape (relative ca/audit plus a real workdir) the
+// daemon could not start, and the egress audit trail was written into the repo
+// the agent edits (fix-daemon-resolves-paths-against-workdir).
+func prepareRun(m *manifest.Manifest, certPath, keyPath string) (*audit.Audit, net.Listener, error) {
+	auditLog, err := audit.New(m.Egress.Audit)
+	if err != nil {
+		return nil, nil, err
+	}
+	ln, err := tunnel.Listen(m.Box.Addr, m.Box.CA, certPath, keyPath)
+	if err != nil {
+		auditLog.Close()
+		return nil, nil, err
+	}
+	if err := os.Chdir(m.Agent.Workdir); err != nil {
+		ln.Close()
+		auditLog.Close()
+		return nil, nil, fmt.Errorf("airtapd: chdir %s: %w", m.Agent.Workdir, err)
+	}
+	return auditLog, ln, nil
 }
 
 // acceptLoop accepts inbound mTLS connections until ctx is canceled, dispatching
@@ -182,7 +211,9 @@ func handleConn(ctx context.Context, loop *agent.Loop, registry *plugin.Registry
 	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
-		fmt.Fprintln(conn, "airtap: empty prompt")
+		// Same in-band sentinel the client turns into a non-zero exit
+		// (fix-run-exit-status-hides-failed-run).
+		fmt.Fprintln(conn, "airtap: error: empty prompt")
 		log.Warn().Msg("airtapd: empty prompt")
 		return
 	}

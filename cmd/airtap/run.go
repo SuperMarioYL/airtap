@@ -86,6 +86,12 @@ airtapd; the thin client is just the prompt in / log out carrier.`,
 	},
 }
 
+// daemonErrorPrefix is the in-band sentinel airtapd writes before closing the
+// connection when the on-box run failed (cmd/airtapd/main.go handleConn). The
+// thin client turns it into a non-zero exit so a failed run is not reported as
+// success to scripts (fix-run-exit-status-hides-failed-run).
+const daemonErrorPrefix = "airtap: error: "
+
 // runStream renders every line the box streams back over conn. The agent loop
 // writes newline-terminated progress lines over the same conn, so a line
 // scanner is the natural framing.
@@ -97,6 +103,10 @@ airtapd; the thin client is just the prompt in / log out carrier.`,
 // returns (EOF / err-closed) and the loop unblocks promptly. closeConn
 // (sync.Once-guarded) is shared with the caller's deferred close to avoid a
 // double-close on the normal-return path.
+//
+// fix-run-exit-status-hides-failed-run: a daemon error line is rendered and
+// then returned as an error, so `airtap run` exits non-zero instead of printing
+// the failure and exiting 0.
 func runStream(ctx context.Context, conn net.Conn, closeConn func(), stream *tui.Stream) error {
 	go func() {
 		<-ctx.Done()
@@ -109,6 +119,9 @@ func runStream(ctx context.Context, conn net.Conn, closeConn func(), stream *tui
 		line := scanner.Text()
 		if err := stream.Render(line); err != nil {
 			return fmt.Errorf("run: render: %w", err)
+		}
+		if msg, ok := strings.CutPrefix(line, daemonErrorPrefix); ok {
+			return fmt.Errorf("run: %s", msg)
 		}
 		if ctx.Err() != nil {
 			return nil

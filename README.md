@@ -13,7 +13,7 @@
 
 Airtap 通过双向 TLS 连接客户端与 airtapd。守护进程按配置调用模型，并在指定工作目录执行工具循环。
 
-v0.7.0 将运行上下文接入模型请求（断开即停，包括进行中的模型调用）、把外部 Agent（Aider）的运行输出流回客户端，并修复发布流水线使预编译二进制随每个版本发布。Aider 运行仍需要相应环境和依赖；下面的初始化示例不启动 Agent。
+v0.8.0 让 `airtap run` 在运行失败时返回非零退出状态，修正 airtapd 在进入工作目录后才解析证书与审计路径导致的启动失败，为 airtapd 增加版本输出，并使清单与工具参数的校验失败不再被静默忽略。
 
 ## 为什么需要它
 
@@ -93,6 +93,8 @@ go run ./cmd/airtap init --out ./local-config
 go run ./cmd/airtap run --manifest ./airtap.yaml "Inspect this repository"
 go run ./cmd/airtap audit --file ./audit.log
 ```
+
+`airtap run` 在守护进程报告失败时以非零状态退出，便于脚本与 CI 判断结果；`airtapd -version` 打印守护进程版本。
 
 ## 配置
 

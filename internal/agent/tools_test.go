@@ -143,3 +143,44 @@ func TestSafePathAcceptsWorkdirRelative(t *testing.T) {
 		t.Fatal("safePath(tools.go) returned empty path")
 	}
 }
+
+// fix-tool-args-json-string-only: firstArg decoded into map[string]string, so
+// any non-string field (a numeric limit, a boolean flag) failed the decode and
+// the helper fell through to returning the WHOLE argument object as the value.
+// read/list then looked for a file literally named `{"path":"main.go",...}` and
+// bash would have tried to run that text as the command.
+func TestFirstArgIgnoresNonStringFields(t *testing.T) {
+	cases := []struct {
+		args string
+		key  string
+		want string
+	}{
+		{`{"path":"main.go","limit":10}`, "path", "main.go"},
+		{`{"path":"main.go","recursive":true}`, "path", "main.go"},
+		{`{"command":"go test ./...","timeout_s":30}`, "command", "go test ./..."},
+		{`{"path":"main.go"}`, "path", "main.go"},
+		{`{"path":5}`, "path", ""},    // right key, wrong type => empty, not the blob
+		{`{"other":"x"}`, "path", ""}, // key absent => empty, not the blob
+	}
+	for _, c := range cases {
+		if got := firstArg(c.args, c.key); got != c.want {
+			t.Fatalf("firstArg(%s, %q) => %q; want %q", c.args, c.key, got, c.want)
+		}
+	}
+}
+
+// The same defect at the dispatch level: a read whose args carry an extra
+// numeric field must still return the file, not a not-found error naming the
+// JSON object.
+func TestDispatchReadWithExtraArgField(t *testing.T) {
+	l := NewLoop(&manifest.Manifest{
+		Agent: manifest.AgentCfg{Workdir: ".", Tools: []string{"read"}},
+	}, nil, nil, nil)
+	out, err := l.Dispatch(context.Background(), "read", `{"path":"tools.go","limit":5}`)
+	if err != nil {
+		t.Fatalf("Dispatch(read with extra field) should succeed, got: %v", err)
+	}
+	if !strings.Contains(out, "func firstArg(") {
+		t.Fatalf("expected tools.go content, got %q", out)
+	}
+}

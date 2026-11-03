@@ -28,13 +28,18 @@ var log = zerolog.New(os.Stderr).With().Timestamp().Logger()
 // goreleaser ldflags `-X main.version=<git tag>` (feat-goreleaser-prebuilt-
 // binary); stamped to the current release for local `go build` so a bare
 // binary reports a real version via `airtap --version`.
-var version = "0.7.0"
+var version = "0.8.0"
 
 // rootCmd is the `airtap` CLI root. Subcommands are wired in init() so
 // each handler file can own its own command + flags.
 var rootCmd = &cobra.Command{
 	Use:   "airtap",
 	Short: "Airtap thin client — drive a 信创 GPU box agent over mTLS",
+	// A run failure is a runtime error, not a usage mistake: print the error
+	// without dumping the whole help block (fix-run-exit-status-hides-failed-run
+	// made daemon-side failures surface as errors, which would otherwise print
+	// usage after every failed run).
+	SilenceUsage: true,
 	Long: `Airtap is the thin-client side of the Airtap m1 MVP.
 
 It loads an airtap.yaml EgressManifest, dials the box over mutual TLS, and

@@ -286,16 +286,33 @@ func toolSchema(name string) map[string]any {
 // firstArg extracts a single argument from the model's args string. It accepts
 // either a JSON object {"<key>":"..."} or a plain string (trimmed). This lets the
 // model call single-arg tools either way without the loop caring.
+//
+// fix-tool-args-json-string-only: the object is decoded value-by-value as JSON
+// and only a string value is returned. Decoding into map[string]string (the
+// prior shape) failed as soon as the model added ANY non-string field, and the
+// helper then returned the whole argument object as the value — read/list looked
+// for a file literally named `{"path":"main.go","limit":10}` and the model got a
+// bogus not-found result. A missing key or a non-string value yields "" so the
+// caller's empty-argument error names the real problem.
 func firstArg(args, key string) string {
 	s := strings.TrimSpace(args)
 	if s == "" {
 		return ""
 	}
 	if strings.HasPrefix(s, "{") {
-		var v map[string]string
+		var v map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(s), &v); err == nil {
-			return strings.TrimSpace(v[key])
+			raw, ok := v[key]
+			if !ok {
+				return ""
+			}
+			var str string
+			if err := json.Unmarshal(raw, &str); err != nil {
+				return ""
+			}
+			return strings.TrimSpace(str)
 		}
+		return ""
 	}
 	return s
 }

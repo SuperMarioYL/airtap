@@ -5,13 +5,81 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/SuperMarioYL/airtap/internal/agent"
+	"github.com/SuperMarioYL/airtap/internal/manifest"
 	"github.com/SuperMarioYL/airtap/internal/plugin"
+	"github.com/SuperMarioYL/airtap/internal/tunnel"
 )
+
+// fix-daemon-resolves-paths-against-workdir: box.ca, egress.audit and the
+// -cert/-key flags are supplied relative to the directory airtapd is started
+// from, while agent.workdir is a different tree entirely (the repo the agent
+// edits). v0.7.0 chdir'd into the workdir FIRST, so prepareRun failed to find
+// the CA next to the manifest and wrote the egress audit trail into the workdir.
+// This test runs from a temp dir holding the manifest + TLS material with the
+// workdir pointing at a second temp dir.
+func TestPrepareRunResolvesPathsBeforeChdir(t *testing.T) {
+	cfgDir := t.TempDir()
+	workDir := t.TempDir()
+	t.Chdir(cfgDir)
+
+	caCert, caKey, err := tunnel.GenCA()
+	if err != nil {
+		t.Fatalf("GenCA: %v", err)
+	}
+	leafCert, leafKey, err := tunnel.GenClientCert(caCert, caKey)
+	if err != nil {
+		t.Fatalf("GenClientCert: %v", err)
+	}
+	write := func(name string, data []byte, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfgDir, name), data, mode); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write("ca.pem", caCert, 0o644)
+	write("airtap.crt", leafCert, 0o644)
+	write("airtap.key", leafKey, 0o600)
+
+	m := &manifest.Manifest{
+		Box:    manifest.Box{Addr: "127.0.0.1:0", TLS: "mTLS", CA: "ca.pem"},
+		Model:  manifest.Model{Endpoint: "http://127.0.0.1:8000/v1", Name: "deepseek-v3"},
+		Egress: manifest.Egress{Allow: []string{"127.0.0.1:8000"}, Mode: manifest.ModeAirgap, Audit: "audit.log"},
+		Agent:  manifest.AgentCfg{Workdir: workDir, Tools: []string{"read"}},
+	}
+
+	auditLog, ln, err := prepareRun(m, "airtap.crt", "airtap.key")
+	if err != nil {
+		t.Fatalf("prepareRun must resolve ca/cert/key/audit from the invocation dir, not the workdir: %v", err)
+	}
+	defer auditLog.Close()
+	defer ln.Close()
+
+	// The audit trail belongs next to the manifest, not inside the repo.
+	if _, err := os.Stat(filepath.Join(cfgDir, "audit.log")); err != nil {
+		t.Fatalf("audit log should be created in the invocation dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "audit.log")); err == nil {
+		t.Fatalf("audit log leaked into agent.workdir — operators' egress trail must not land in the edited repo")
+	}
+
+	// Only the agent tools run inside the workdir.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	gotCwd, _ := filepath.EvalSymlinks(cwd)
+	wantCwd, _ := filepath.EvalSymlinks(workDir)
+	if gotCwd != wantCwd {
+		t.Fatalf("prepareRun should end in the agent workdir %q, got cwd %q", wantCwd, gotCwd)
+	}
+}
 
 // fix-daemon-loop-keeps-running-after-client-disconnect: runCtx must be tied
 // to the conn lifetime so a thin-client disconnect (Ctrl-C on `airtap run`

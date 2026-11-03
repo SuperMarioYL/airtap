@@ -13,7 +13,7 @@
 
 Airtap connects a thin client to airtapd over mutual TLS. The daemon runs the model and tool loop against the work directory you configure.
 
-v0.7.0 threads the run context into the model request (a disconnect stops even an in-flight model call), streams external-agent (Aider) run output back to the client, and fixes the release pipeline so prebuilt binaries ship with every version. Running Aider still requires its environment and dependencies; the initialization example below does not launch an agent.
+v0.8.0 makes `airtap run` exit non-zero when the run failed, fixes airtapd resolving its certificate and audit paths only after entering the work directory (which prevented startup), adds a version report to airtapd, and stops silently accepting a handshake value and tool arguments it cannot honor.
 
 ## Why use it
 
@@ -93,6 +93,8 @@ go run ./cmd/airtap init --out ./local-config
 go run ./cmd/airtap run --manifest ./airtap.yaml "Inspect this repository"
 go run ./cmd/airtap audit --file ./audit.log
 ```
+
+`airtap run` exits non-zero when the daemon reports a failure, so scripts and CI can judge the result; `airtapd -version` prints the daemon version.
 
 ## Configuration
 

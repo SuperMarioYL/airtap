@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -78,5 +79,43 @@ func TestRunStreamRendersLines(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("runStream hung on a normal data-then-EOF stream")
+	}
+}
+
+// fix-run-exit-status-hides-failed-run: airtapd reports a failed run as an
+// in-band "airtap: error: ..." line and then closes the conn. runStream used to
+// return nil on that EOF, so `airtap run` exited 0 after printing the error and
+// every script/CI wrapping it treated a failed run as success. The daemon error
+// sentinel must become a non-nil error.
+func TestRunStreamReturnsErrorOnDaemonErrorLine(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+
+	var closeOnce sync.Once
+	closeConn := func() { closeOnce.Do(func() { c1.Close() }) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := tui.NewStream()
+	defer stream.Close()
+
+	go func() {
+		_, _ = c2.Write([]byte("airtap: model call 1\n"))
+		_, _ = c2.Write([]byte("airtap: error: agent: model chat: connection refused\n"))
+		_ = c2.Close()
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- runStream(ctx, c1, closeConn, stream) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected a non-nil error after the daemon reported failure; got nil (exit status would be 0)")
+		}
+		if !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("error should carry the daemon message, got: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runStream hung on the daemon error line")
 	}
 }

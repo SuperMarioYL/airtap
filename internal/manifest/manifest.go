@@ -105,8 +105,12 @@ func (m *Manifest) Validate() error {
 	if strings.TrimSpace(m.Box.Addr) == "" {
 		errs = append(errs, "box.addr is required")
 	}
-	if strings.TrimSpace(m.Box.TLS) == "" {
-		errs = append(errs, "box.tls is required")
+	// fix-manifest-accepts-ignored-tls-value: box.tls declares the handshake
+	// kind and the code only implements mutual TLS (tunnel.Dial/Listen never
+	// read this field). Accepting any other value silently ran a handshake the
+	// operator did not ask for, so the value is validated rather than ignored.
+	if !strings.EqualFold(strings.TrimSpace(m.Box.TLS), "mTLS") {
+		errs = append(errs, fmt.Sprintf("box.tls must be \"mTLS\" (only mutual TLS is supported), got %q", m.Box.TLS))
 	}
 	if strings.TrimSpace(m.Box.CA) == "" {
 		errs = append(errs, "box.ca is required")
