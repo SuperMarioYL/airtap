@@ -28,7 +28,7 @@ var log = zerolog.New(os.Stderr).With().Timestamp().Logger()
 // goreleaser ldflags `-X main.version=<git tag>` (feat-goreleaser-prebuilt-
 // binary); stamped to the current release for local `go build` so a bare
 // binary reports a real version via `airtap --version`.
-var version = "0.8.0"
+var version = "0.9.0"
 
 // rootCmd is the `airtap` CLI root. Subcommands are wired in init() so
 // each handler file can own its own command + flags.
@@ -214,16 +214,18 @@ operators who want a raw tunnel without running the agent loop.`,
 		if caPath == "" {
 			caPath = m.Box.CA
 		}
-		conn, err := tunnel.Dial(m.Box.Addr, caPath, connectFlags.cert, connectFlags.key)
+		// Cancel on SIGINT so a Ctrl-C tears down the dial and both copy
+		// goroutines (the dial context must exist BEFORE DialContext, otherwise
+		// the signal handler would only cancel a context nobody waits on).
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+
+		conn, err := tunnel.DialContext(ctx, m.Box.Addr, caPath, connectFlags.cert, connectFlags.key)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
 		log.Info().Str("addr", m.Box.Addr).Msg("connect: mTLS established")
-
-		// Cancel on SIGINT so a Ctrl-C tears down both copy goroutines.
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer cancel()
 
 		errc := make(chan error, 2)
 		go func() { _, err := io.Copy(os.Stdout, conn); errc <- err }()

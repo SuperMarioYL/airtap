@@ -13,7 +13,7 @@
 
 Airtap connects a thin client to airtapd over mutual TLS. The daemon runs the model and tool loop against the work directory you configure.
 
-v0.8.0 makes `airtap run` exit non-zero when the run failed, fixes airtapd resolving its certificate and audit paths only after entering the work directory (which prevented startup), adds a version report to airtapd, and stops silently accepting a handshake value and tool arguments it cannot honor.
+v0.9.0 delivers multi-line prompts intact, bounds the mTLS handshake so a stalled peer cannot hang `airtap run` and Ctrl-C works during connection setup, answers a second concurrent run with an explicit busy error instead of waiting silently, and backs the accept loop off instead of spinning a core on a persistent error.
 
 ## Why use it
 

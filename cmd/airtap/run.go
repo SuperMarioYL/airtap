@@ -9,6 +9,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -62,7 +63,7 @@ airtapd; the thin client is just the prompt in / log out carrier.`,
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer cancel()
 
-		conn, err := tunnel.Dial(m.Box.Addr, caPath, runFlags.cert, runFlags.key)
+		conn, err := tunnel.DialContext(ctx, m.Box.Addr, caPath, runFlags.cert, runFlags.key)
 		if err != nil {
 			return err
 		}
@@ -74,8 +75,16 @@ airtapd; the thin client is just the prompt in / log out carrier.`,
 		defer closeConn()
 		log.Info().Str("addr", m.Box.Addr).Str("model", m.Model.Name).Msg("run: mTLS established")
 
-		// The daemon reads the first line as the task prompt.
-		if _, err := io.WriteString(conn, prompt+"\n"); err != nil {
+		// The daemon reads the first line as the task prompt, so the prompt is
+		// framed as a JSON string: json.Marshal escapes newlines and guarantees
+		// exactly one line, so a multi-line prompt (a pasted stack trace, a spec
+		// file, `airtap run "$(cat report.md)"`) arrives whole instead of being
+		// silently truncated to its first line (fix-run-truncates-multiline-prompt).
+		payload, err := json.Marshal(prompt)
+		if err != nil {
+			return fmt.Errorf("run: encode prompt: %w", err)
+		}
+		if _, err := io.WriteString(conn, string(payload)+"\n"); err != nil {
 			return fmt.Errorf("run: send prompt: %w", err)
 		}
 

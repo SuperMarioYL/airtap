@@ -6,6 +6,7 @@
 package tunnel
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -27,8 +28,25 @@ const DialTimeout = 10 * time.Second
 
 // Dial opens an mTLS connection to addr. caPath is the CA used to verify
 // the daemon's leaf cert; certPath/keyPath is the client's own leaf used
-// for client authentication.
+// for client authentication. It is the context-free convenience form of
+// DialContext: prefer DialContext wherever the caller has a run context, so
+// Ctrl-C / SIGTERM can abort connection setup.
 func Dial(addr, caPath, certPath, keyPath string) (*tls.Conn, error) {
+	return DialContext(context.Background(), addr, caPath, certPath, keyPath)
+}
+
+// DialContext opens an mTLS connection to addr under ctx.
+//
+// fix-tunnel-handshake-has-no-deadline: DialTimeout used to bound only the TCP
+// connect; tls.Conn.Handshake then ran with no deadline, so a peer that accepted
+// TCP and never spoke (raised firewall, saturated airtapd, a tarpit) blocked the
+// thin client forever, and Ctrl-C could not break out because
+// signal.NotifyContext had already replaced the SIGINT default disposition while
+// nothing observed the context. The handshake is now bounded two ways: ctx
+// cancellation (HandshakeContext) and a deadline on the raw conn derived from the
+// ctx deadline, or DialTimeout when ctx has none. The deadline is cleared after a
+// successful handshake so an established stream keeps no residual read deadline.
+func DialContext(ctx context.Context, addr, caPath, certPath, keyPath string) (*tls.Conn, error) {
 	pool, err := loadCAPool(caPath)
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: load CA: %w", err)
@@ -49,15 +67,25 @@ func Dial(addr, caPath, certPath, keyPath string) (*tls.Conn, error) {
 		MinVersion: tls.VersionTLS12,
 	}
 	d := net.Dialer{Timeout: DialTimeout}
-	raw, err := d.Dial("tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: dial %s: %w", addr, err)
 	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(DialTimeout)
+	}
+	// Bound the handshake on the socket as well as through ctx: a canceled ctx
+	// covers Ctrl-C, the deadline covers a peer that simply never answers.
+	_ = raw.SetDeadline(deadline)
 	tlsConn := tls.Client(raw, config)
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		raw.Close()
 		return nil, fmt.Errorf("tunnel: handshake %s: %w", addr, err)
 	}
+	// The stream is live: drop the setup deadline so a long quiet generation
+	// phase is not killed by it.
+	_ = raw.SetDeadline(time.Time{})
 	return tlsConn, nil
 }
 
@@ -263,4 +291,3 @@ func parseSigner(pemBytes []byte) (crypto.Signer, error) {
 	}
 	return nil, fmt.Errorf("unsupported key PEM type %q", block.Type)
 }
-

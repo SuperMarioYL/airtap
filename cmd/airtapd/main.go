@@ -10,6 +10,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/SuperMarioYL/airtap/internal/agent"
 	"github.com/SuperMarioYL/airtap/internal/audit"
@@ -39,12 +42,26 @@ var log = zerolog.New(os.Stderr).With().Timestamp().Logger()
 // release. Before v0.8.0 this variable did not exist, so the ldflag the release
 // pipeline passed to airtapd was silently a no-op (fix-airtapd-version-surface-
 // and-lockstep) and an operator on the box had no way to identify the build.
-var version = "0.8.0"
+var version = "0.9.0"
 
-// loopMu serializes loop runs. The agent Loop holds a single output sink
-// (l.out) set via SetOutput; concurrent connections would otherwise
-// clobber each other's sink. MVP is single-operator, so queueing is fine.
-var loopMu sync.Mutex
+// runSlot serializes loop runs: a one-slot semaphore. The agent Loop holds a
+// single output sink set via SetOutput, so concurrent connections would clobber
+// each other. It replaces the v0.6.0-v0.8.0 loopMu sync.Mutex, which made a
+// second thin client block in Lock() with no context awareness — its Ctrl-C
+// cancelled a context that did not exist yet, so it waited forever with a blank
+// terminal (fix-second-run-blocks-forever-on-loop-mutex). Acquisition is
+// non-blocking: a busy box answers with an in-band error the client turns into a
+// non-zero exit. MVP is single-operator, so one slot is the right size.
+var runSlot = make(chan struct{}, 1)
+
+// acceptRetry bounds the backoff after a persistent ln.Accept error. Without it
+// the v0.8.0 error path logged and continued with zero delay, so a retryable
+// condition (EMFILE/ENFILE, an ECONNABORTED storm) spun the daemon at 100% CPU
+// and flooded stderr until SIGTERM (fix-accept-loop-spins-on-persistent-error).
+const (
+	acceptRetryMin = 5 * time.Millisecond
+	acceptRetryMax = time.Second
+)
 
 func main() {
 	manifestPath := flag.String("manifest", "./airtap.yaml", "path to airtap.yaml EgressManifest")
@@ -175,6 +192,11 @@ func prepareRun(m *manifest.Manifest, certPath, keyPath string) (*audit.Audit, n
 // on-box loop runCtx to conn lifetime (fix-daemon-loop-keeps-running-after-
 // client-disconnect); this closes the same blocking-on-a-read class one layer
 // out, at the daemon accept loop.
+//
+// fix-accept-loop-spins-on-persistent-error (v0.9.0): a non-shutdown Accept
+// error now backs off (5ms doubling to 1s, abortable by ctx) instead of logging
+// and continuing with zero delay, so an fd-table or connection-storm error
+// degrades to a slow retry rather than a 100%-CPU spin.
 func acceptLoop(ctx context.Context, ln net.Listener, handle func(net.Conn)) {
 	var closeOnce sync.Once
 	closeLn := func() { closeOnce.Do(func() { ln.Close() }) }
@@ -182,17 +204,30 @@ func acceptLoop(ctx context.Context, ln net.Listener, handle func(net.Conn)) {
 		<-ctx.Done()
 		closeLn()
 	}()
+	delay := acceptRetryMin
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				// Signal-driven shutdown: the ctx.Done goroutine closed the
-				// listener, unblocking Accept. Drain is complete.
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				// Signal-driven shutdown (or a listener someone else closed):
+				// the drain is complete and there is nothing left to accept.
 				return
 			}
 			log.Error().Err(err).Msg("airtapd: accept")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			if delay < acceptRetryMax {
+				delay *= 2
+				if delay > acceptRetryMax {
+					delay = acceptRetryMax
+				}
+			}
 			continue
 		}
+		delay = acceptRetryMin
 		go handle(conn)
 	}
 }
@@ -209,7 +244,7 @@ func handleConn(ctx context.Context, loop *agent.Loop, registry *plugin.Registry
 		log.Error().Err(err).Msg("airtapd: read prompt")
 		return
 	}
-	prompt = strings.TrimSpace(prompt)
+	prompt = decodePrompt(strings.TrimSpace(prompt))
 	if prompt == "" {
 		// Same in-band sentinel the client turns into a non-zero exit
 		// (fix-run-exit-status-hides-failed-run).
@@ -217,11 +252,6 @@ func handleConn(ctx context.Context, loop *agent.Loop, registry *plugin.Registry
 		log.Warn().Msg("airtapd: empty prompt")
 		return
 	}
-
-	// Serialize so the shared loop's output sink is not clobbered by a
-	// second concurrent connection mid-run.
-	loopMu.Lock()
-	defer loopMu.Unlock()
 
 	// fix-daemon-loop-keeps-running-after-client-disconnect: tie runCtx to the
 	// conn lifetime so a thin-client disconnect (Ctrl-C on `airtap run`)
@@ -232,6 +262,20 @@ func handleConn(ctx context.Context, loop *agent.Loop, registry *plugin.Registry
 	// is empty after the prompt was consumed) so any buffered bytes drain too.
 	runCtx, cancel := connContext(ctx, reader)
 	defer cancel()
+
+	// fix-second-run-blocks-forever-on-loop-mutex: one run at a time, answered
+	// fast. A second thin client must not block in a mutex whose acquisition
+	// ignores its context (its Ctrl-C would cancel a context nobody waits on).
+	// The busy answer uses the same in-band error prefix, so `airtap run` exits
+	// non-zero with an actionable message instead of hanging on a blank terminal.
+	select {
+	case runSlot <- struct{}{}:
+		defer func() { <-runSlot }()
+	default:
+		fmt.Fprintln(conn, "airtap: error: box busy with another run")
+		log.Warn().Msg("airtapd: run rejected — box busy")
+		return
+	}
 
 	// fix-plugin-registry-never-consulted (v0.6.0): when the manifest declares
 	// an agent.plugin, dispatch the run to that plugin (resolved at startup)
@@ -269,6 +313,24 @@ func handleConn(ctx context.Context, loop *agent.Loop, registry *plugin.Registry
 		fmt.Fprintf(conn, "airtap: error: %v\n", err)
 		log.Error().Err(err).Msg("airtapd: loop")
 	}
+}
+
+// decodePrompt decodes the first line of the run protocol. `airtap run` frames
+// the task as a JSON string (json.Marshal) so newlines -- a pasted stack trace, a
+// spec file, `airtap run "$(cat report.md)"` -- survive the single-line wire
+// framing instead of being truncated to their first line
+// (fix-run-truncates-multiline-prompt). A hand-typed line over `airtap connect`
+// is not a JSON string and is returned verbatim, so the raw debug surface keeps
+// its first-line contract.
+func decodePrompt(line string) string {
+	if !strings.HasPrefix(line, `"`) {
+		return line
+	}
+	var s string
+	if err := json.Unmarshal([]byte(line), &s); err != nil {
+		return line
+	}
+	return s
 }
 
 // connContext returns a context derived from parent that is canceled as soon

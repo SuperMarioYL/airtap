@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -254,5 +257,152 @@ func TestHandleConnRejectsUnknownPlugin(t *testing.T) {
 	line := sc.Text()
 	if !strings.Contains(line, "agent.plugin") || !strings.Contains(line, "nope") || !strings.Contains(line, "unknown") {
 		t.Fatalf("error line should mention the unknown plugin; got %q", line)
+	}
+}
+
+// fix-run-truncates-multiline-prompt: `airtap run` frames the prompt as a JSON
+// string so a multi-line task survives the one-line wire framing. v0.8.0 read
+// the first line verbatim and drained the rest, so a pasted stack trace or a
+// spec file reached the model with every line after the first deleted. This
+// asserts the decoded prompt is byte-identical to what the client sent.
+func TestHandleConnDecodesMultilinePrompt(t *testing.T) {
+	fp := &fakePlugin{done: make(chan struct{})}
+	registry := plugin.NewRegistry()
+	registry.Register("fake", &fakeLoader{p: fp})
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	loop := agent.NewLoop(nil, nil, nil, nil)
+	go handleConn(context.Background(), loop, registry, "fake", c1)
+
+	const want = "line one\nline two\n\n  indented four\n"
+	payload, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal prompt: %v", err)
+	}
+	if _, err := c2.Write(append(payload, '\n')); err != nil {
+		t.Fatalf("write prompt: %v", err)
+	}
+
+	select {
+	case <-fp.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("plugin Run was not invoked within 2s")
+	}
+	if fp.gotPrompt != want {
+		t.Fatalf("multi-line prompt truncated or altered:\nwant %q\ngot  %q", want, fp.gotPrompt)
+	}
+}
+
+// The raw-line fallback: a hand-typed line over `airtap connect` is not a JSON
+// string, so it must reach the agent verbatim (the debug surface keeps its
+// first-line contract). TestHandleConnDispatchesToPlugin already covers the
+// dispatch path; this locks the decode fallback itself.
+func TestDecodePromptFallsBackToRawLine(t *testing.T) {
+	for _, in := range []string{
+		"fix server.go",
+		"a line with \"quotes\" inside",
+		`{"path":"x"}`, // JSON object, not a JSON string
+		`"unterminated`,
+	} {
+		if got := decodePrompt(in); got != in {
+			t.Fatalf("decodePrompt(%q) = %q; want the raw line", in, got)
+		}
+	}
+	if got := decodePrompt(`"multi\nline"`); got != "multi\nline" {
+		t.Fatalf("decodePrompt(JSON string) = %q; want %q", got, "multi\nline")
+	}
+}
+
+// fix-second-run-blocks-forever-on-loop-mutex: with the slot occupied, a second
+// client must get an actionable in-band error immediately, not block in a mutex
+// whose acquisition ignores its context.
+func TestHandleConnRejectsSecondRunWhileBusy(t *testing.T) {
+	fp := &fakePlugin{done: make(chan struct{})}
+	registry := plugin.NewRegistry()
+	registry.Register("fake", &fakeLoader{p: fp})
+
+	// Occupy the single run slot for the duration of the test.
+	runSlot <- struct{}{}
+	defer func() { <-runSlot }()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	loop := agent.NewLoop(nil, nil, nil, nil)
+	done := make(chan struct{})
+	go func() { handleConn(context.Background(), loop, registry, "fake", c1); close(done) }()
+
+	if _, err := c2.Write([]byte("second run\n")); err != nil {
+		t.Fatalf("write prompt: %v", err)
+	}
+
+	// net.Pipe is unbuffered, so the busy line must be drained concurrently or
+	// the daemon-side write would block (which is the very hang being tested).
+	lineCh := make(chan string, 1)
+	go func() {
+		line, err := bufio.NewReader(c2).ReadString('\n')
+		if err != nil {
+			lineCh <- "ERR: " + err.Error()
+			return
+		}
+		lineCh <- line
+	}()
+
+	select {
+	case <-fp.done:
+		t.Fatalf("second run dispatched to the plugin while the slot was occupied")
+	case <-done:
+		// expected: handleConn returned after writing the busy line
+	case <-time.After(2 * time.Second):
+		t.Fatalf("second run did not fail fast — it is blocking on the run slot")
+	}
+
+	var line string
+	select {
+	case line = <-lineCh:
+	case <-time.After(time.Second):
+		t.Fatalf("no in-band busy line was written")
+	}
+	if !strings.Contains(line, "airtap: error:") || !strings.Contains(line, "busy") {
+		t.Fatalf("expected an in-band busy error the client turns into exit 1; got %q", line)
+	}
+}
+
+// errListener always fails Accept, simulating a persistent fd-table error.
+type errListener struct{ attempts int32 }
+
+func (l *errListener) Accept() (net.Conn, error) {
+	atomic.AddInt32(&l.attempts, 1)
+	return nil, errors.New("accept: too many open files")
+}
+func (l *errListener) Close() error   { return nil }
+func (l *errListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// fix-accept-loop-spins-on-persistent-error: a repeating non-shutdown Accept
+// error must back off rather than hot-loop at 100% CPU while flooding the log.
+func TestAcceptLoopBacksOffOnPersistentError(t *testing.T) {
+	ln := &errListener{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		acceptLoop(ctx, ln, func(net.Conn) {})
+		close(done)
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("acceptLoop did not exit within 2s of ctx cancel")
+	}
+
+	if n := atomic.LoadInt32(&ln.attempts); n > 50 {
+		t.Fatalf("acceptLoop made %d immediate retries in 120ms — it is spinning, not backing off", n)
 	}
 }
