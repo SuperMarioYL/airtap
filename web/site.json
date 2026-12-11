@@ -105,6 +105,10 @@
   },
   "limitations": [
     {
+      "en": "One run at a time per daemon: a second concurrent `airtap run` returns a busy error immediately instead of queueing.",
+      "zh": "每个守护进程同一时间只运行一个任务：并发的第二个 `airtap run` 会立即返回忙碌错误，而不是排队等待。"
+    },
+    {
       "en": "The offline demo checks configuration and policy membership only. It does not start a daemon, call a model, or validate Linux isolation.",
       "zh": "离线示例只检查配置和策略匹配，不启动守护进程、不调用模型，也不验证 Linux 隔离。"
     },
